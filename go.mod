@@ -1,10 +1,10 @@
 module github.com/rexlx/sweetshell
 
-go 1.25.0
+go 1.26.3
 
 require (
 	github.com/lib/pq v1.12.3
-	golang.org/x/crypto v0.50.0
+	golang.org/x/crypto v0.59.0
 )
 
-require golang.org/x/sys v0.43.0 // indirect
+require golang.org/x/sys v0.50.0 // indirect

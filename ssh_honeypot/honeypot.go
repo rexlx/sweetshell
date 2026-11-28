@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/rexlx/sweetshell/internal"
@@ -17,8 +16,7 @@ import (
 )
 
 type SSHHoneypot struct {
-	Memory   sync.RWMutex
-	Stats    []internal.Stat
+	Stats    *internal.RingBuffer
 	Port     int
 	listener net.Listener
 	StopChan chan struct{}
@@ -27,7 +25,7 @@ type SSHHoneypot struct {
 func NewSSHHoneypot(port int) *SSHHoneypot {
 	return &SSHHoneypot{
 		Port:     port,
-		Stats:    make([]internal.Stat, 0),
+		Stats:    internal.NewRingBuffer(100),
 		StopChan: make(chan struct{}),
 	}
 }
@@ -118,27 +116,18 @@ func (s *SSHHoneypot) Stop() error {
 }
 
 func (s *SSHHoneypot) ClearData() error {
-	s.Memory.Lock()
-	defer s.Memory.Unlock()
-	s.Stats = []internal.Stat{}
+	s.Stats.Clear()
 	return nil
 }
 
 func (s *SSHHoneypot) AddStat(stat internal.Stat) error {
-	// 1. Maintain in-memory stats for the legacy API if needed
-	s.Memory.Lock()
-	s.Stats = append(s.Stats, stat)
-	s.Memory.Unlock()
+	// 1. Maintain in-memory stats in the bounded ring buffer
+	s.Stats.Add(stat)
 
 	// 2. Persist to Postgres using the global DB object
 	return internal.StoreActivity("ssh", stat)
 }
 
 func (s *SSHHoneypot) GetStats() ([]internal.Stat, error) {
-	s.Memory.RLock()
-	defer s.Memory.RUnlock()
-	// Return a copy of the slice to avoid data races when the API reads it
-	statsCopy := make([]internal.Stat, len(s.Stats))
-	copy(statsCopy, s.Stats)
-	return statsCopy, nil
+	return s.Stats.GetAll(), nil
 }
