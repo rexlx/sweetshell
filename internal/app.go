@@ -34,6 +34,7 @@ type AppMetrics struct {
 	ReputationRequests atomic.Uint64 `json:"reputation_requests"`
 	HistoryRequests    atomic.Uint64 `json:"history_requests"`
 	RejectedRequests   atomic.Uint64 `json:"rejected_requests"`
+	IndicatorsRequests atomic.Uint64 `json:"indicators_requests"`
 }
 
 // Snapshot returns a copy of the current atomic counter values as standard integers.
@@ -45,6 +46,7 @@ func (m *AppMetrics) Snapshot() map[string]uint64 {
 		"reputation_requests": m.ReputationRequests.Load(),
 		"history_requests":    m.HistoryRequests.Load(),
 		"rejected_requests":   m.RejectedRequests.Load(),
+		"indicators_requests": m.IndicatorsRequests.Load(),
 	}
 }
 
@@ -73,6 +75,8 @@ func NewApp(apiKey string, logRotationFrequency time.Duration) *App {
 	app.Gateway.Handle("GET /history", app.AuthMiddleware(http.HandlerFunc(app.HandleGetHistory)))
 	app.Gateway.Handle("/honeypots", app.AuthMiddleware(http.HandlerFunc(app.HandleListHoneypots)))
 	app.Gateway.Handle("GET /reputation/{value}", app.AuthMiddleware(http.HandlerFunc(app.HandleGetReputation)))
+	app.Gateway.Handle("POST /indicators", app.AuthMiddleware(http.HandlerFunc(app.HandleAddIndicators)))
+	app.Gateway.Handle("POST /reputation", app.AuthMiddleware(http.HandlerFunc(app.HandleAddIndicators)))
 	return app
 }
 

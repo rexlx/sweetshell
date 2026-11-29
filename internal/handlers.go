@@ -1,10 +1,14 @@
 package internal
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -146,6 +150,11 @@ func (a *App) HandleListHoneypots(w http.ResponseWriter, r *http.Request) {
 func (a *App) HandleGetReputation(w http.ResponseWriter, r *http.Request) {
 	a.Metrics.ReputationRequests.Add(1)
 
+	if DB == nil {
+		http.Error(w, "Database unavailable", http.StatusInternalServerError)
+		return
+	}
+
 	value := r.PathValue("value")
 	if value == "" {
 		http.Error(w, "Value parameter is required", http.StatusBadRequest)
@@ -155,10 +164,17 @@ func (a *App) HandleGetReputation(w http.ResponseWriter, r *http.Request) {
 	var reputation string
 	var count int
 	var lastSeen time.Time
+	var username sql.NullString
 
-	// Query the global DB object
-	query := `SELECT reputation, occurrence_count, last_seen FROM indicators WHERE value = $1`
-	err := DB.QueryRow(query, value).Scan(&reputation, &count, &lastSeen)
+	// Query the global DB object, retrieving reputation, occurrence count, last seen, and username
+	query := `SELECT reputation, occurrence_count, last_seen, username FROM indicators WHERE value = $1`
+	err := DB.QueryRow(query, value).Scan(&reputation, &count, &lastSeen, &username)
+
+	if err != nil && strings.Contains(err.Error(), "username") {
+		// Fallback for schema versions without username column
+		query = `SELECT reputation, occurrence_count, last_seen FROM indicators WHERE value = $1`
+		err = DB.QueryRow(query, value).Scan(&reputation, &count, &lastSeen)
+	}
 
 	if err == sql.ErrNoRows {
 		// If the value isn't in our DB yet, we return an 'unknown' status instead of 404
@@ -170,18 +186,20 @@ func (a *App) HandleGetReputation(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	} else if err != nil {
-		http.Error(w, "Database query failed", http.StatusInternalServerError)
+		http.Error(w, "Database query failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	// Prepare response
 	response := struct {
 		Value      string    `json:"value"`
+		Username   string    `json:"username,omitempty"`
 		Reputation string    `json:"reputation"`
 		Hits       int       `json:"total_hits"`
 		LastSeen   time.Time `json:"last_seen"`
 	}{
 		Value:      value,
+		Username:   username.String,
 		Reputation: reputation,
 		Hits:       count,
 		LastSeen:   lastSeen,
@@ -189,4 +207,107 @@ func (a *App) HandleGetReputation(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
+}
+
+// parseIndicatorRequest parses either a single IndicatorInput or a slice of IndicatorInputs
+// from various valid JSON payloads (single object, JSON array, or wrapper object with a slice).
+func parseIndicatorRequest(body []byte) ([]IndicatorInput, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("request body cannot be empty")
+	}
+
+	// 1. JSON Array: [{"ip": "...", "username": "..."}, ...]
+	if trimmed[0] == '[' {
+		var list []IndicatorInput
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, fmt.Errorf("invalid JSON array: %w", err)
+		}
+		return list, nil
+	}
+
+	// 2. JSON Object: can be a single indicator or a wrapper holding a list
+	var wrapper struct {
+		IndicatorInput
+		Indicators []IndicatorInput `json:"indicators"`
+		Values     []IndicatorInput `json:"values"`
+		Items      []IndicatorInput `json:"items"`
+		Data       []IndicatorInput `json:"data"`
+	}
+
+	if err := json.Unmarshal(trimmed, &wrapper); err != nil {
+		return nil, fmt.Errorf("invalid JSON object: %w", err)
+	}
+
+	if len(wrapper.Indicators) > 0 {
+		return wrapper.Indicators, nil
+	}
+	if len(wrapper.Values) > 0 {
+		return wrapper.Values, nil
+	}
+	if len(wrapper.Items) > 0 {
+		return wrapper.Items, nil
+	}
+	if len(wrapper.Data) > 0 {
+		return wrapper.Data, nil
+	}
+
+	if wrapper.GetIP() != "" {
+		return []IndicatorInput{wrapper.IndicatorInput}, nil
+	}
+
+	return nil, fmt.Errorf("no valid indicator or IP address found in request")
+}
+
+// HandleAddIndicators batch-inserts or updates IP indicators with usernames into the indicators table.
+// It handles single indicator objects or batch arrays, deduplicating and chunking them performantly.
+func (a *App) HandleAddIndicators(w http.ResponseWriter, r *http.Request) {
+	a.Metrics.IndicatorsRequests.Add(1)
+
+	if DB == nil {
+		http.Error(w, "Database unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	// Limit body size to 10MB to prevent memory exhaustion
+	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "Failed to read request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	entries, err := parseIndicatorRequest(body)
+	if err != nil {
+		http.Error(w, "Invalid request payload: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// Validate that at least one entry has an IP address
+	validEntries := make([]IndicatorInput, 0, len(entries))
+	for _, entry := range entries {
+		if entry.GetIP() != "" {
+			validEntries = append(validEntries, entry)
+		}
+	}
+
+	if len(validEntries) == 0 {
+		http.Error(w, "No valid IP addresses provided in request", http.StatusBadRequest)
+		return
+	}
+
+	processed, err := BatchInsertIndicators(validEntries)
+	if err != nil {
+		http.Error(w, "Database batch insert failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":         "success",
+		"message":        "Indicators added successfully",
+		"processed":      processed,
+		"total_received": len(entries),
+	})
 }
